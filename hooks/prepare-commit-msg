@@ -1,0 +1,227 @@
+#!/bin/sh
+#
+# prepare-commit-msg hook.
+# Asks a local Ollama model for an English commit header in the
+# Conventional Commits form "type(scope): description" and writes it
+# as a draft into the commit message file. The person reviews the draft,
+# edits it if needed and presses Commit.
+#
+# Git passes the hook:
+#   $1 - path to the commit message file (the draft is written here)
+#   $2 - message source: message, template, merge, squash, commit or empty
+#   $3 - commit SHA (only when the source is "commit")
+#
+# The hook always exits with code 0, so it never blocks a commit:
+# on any problem it prints the reason and leaves the message to the person.
+
+messageFile="$1"
+messageSource="$2"
+
+# Settings can be overridden with environment variables
+ollamaUrl="${OLLAMA_COMMIT_URL:-http://localhost:11434/api/generate}"
+ollamaModel="${OLLAMA_COMMIT_MODEL:-qwen2.5-coder:1.5b}"
+requestTimeout="${OLLAMA_COMMIT_TIMEOUT:-45}"
+connectTimeout=3
+maxDiffBytes=12000
+maxHeaderLength=72
+headerPattern='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: [^ ].*$'
+logPrefix="prepare-commit-msg:"
+
+printInfo() {
+  echo "$logPrefix $1" >&2
+}
+
+# Explains why there is no draft and leaves the message to the person.
+# The note starts with "#", so Git drops it when the editor is used.
+giveUp() {
+  printInfo "$1"
+  printInfo "no AI draft, write the commit message manually."
+  printf '# AI draft unavailable: %s\n# Replace these lines with your own commit message.\n' "$1" >> "$messageFile"
+  exit 0
+}
+
+# Turns any text from stdin into the inside of a JSON string
+jsonEscape() {
+  tr -d '\000-\010\013\014\016-\037' \
+    | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/\\t/g' -e 's/\r$//' \
+    | awk '{ printf "%s%s", (NR > 1 ? "\\n" : ""), $0 }'
+}
+
+# Turns the inside of a JSON string from stdin back into plain text
+jsonUnescape() {
+  sed -e 's/\\\\/\x01/g' \
+      -e 's/\\n/\n/g' \
+      -e 's/\\t/ /g' \
+      -e 's/\\r//g' \
+      -e 's/\\"/"/g' \
+      -e 's/\\u003c/</g' \
+      -e 's/\\u003e/>/g' \
+      -e 's/\\u0026/\&/g' \
+      -e 's/\x01/\\/g'
+}
+
+if [ "$OLLAMA_COMMIT_DISABLE" = "1" ]; then
+  exit 0
+fi
+
+# Merge, squash and --amend already have their own message
+case "$messageSource" in
+  merge|squash|commit)
+    exit 0
+    ;;
+esac
+
+# Keep a message the person has already typed (comment lines do not count)
+existingText=$(grep -v '^#' "$messageFile" 2>/dev/null | tr -d '[:space:]')
+if [ -n "$existingText" ]; then
+  exit 0
+fi
+
+# Only the staged changes go into the commit, so only they are described
+stagedDiff=$(git diff --cached --no-color --no-ext-diff)
+if [ -z "$stagedDiff" ]; then
+  printInfo "staged diff is empty, nothing to describe."
+  exit 0
+fi
+
+if ! command -v curl >/dev/null 2>&1; then
+  giveUp "curl was not found, cannot call Ollama."
+fi
+
+# A small model has a small context window, so a long diff is cut,
+# but the list of files is always sent in full
+stagedFiles=$(git diff --cached --no-color --name-status)
+shortDiff=$(printf '%s\n' "$stagedDiff" | head -c "$maxDiffBytes")
+
+# A small model often invents the scope, so we suggest it ourselves:
+# the file name without extension when only one file is staged
+stagedNames=$(git diff --cached --name-only)
+stagedCount=$(printf '%s\n' "$stagedNames" | wc -l)
+scopeHint="any short module name or none"
+if [ "$stagedCount" -eq 1 ]; then
+  scopeHint=$(printf '%s\n' "$stagedNames" | sed -e 's#.*/##' -e 's/^\.//' -e 's/\.[^.]*$//' | tr 'A-Z' 'a-z')
+fi
+
+# The type is also easy to guess from the file names:
+# only texts means docs, only git and editor settings means chore
+typeHint="choose the type from the diff"
+if ! printf '%s\n' "$stagedNames" | grep -q -v -i -E '(\.md|\.txt|(^|/)license)$'; then
+  typeHint="docs"
+elif ! printf '%s\n' "$stagedNames" | grep -q -v -E '(^|/)\.(gitignore|gitattributes|editorconfig)$'; then
+  typeHint="chore"
+fi
+
+# New files are "added", not "updated" or "fixed"
+verbHint="choose the verb from the diff"
+if ! printf '%s\n' "$stagedFiles" | grep -q -v '^A'; then
+  verbHint="add (all files are new)"
+fi
+
+# Rules go to the "system" field, the diff and the final question to "prompt":
+# small models follow the instruction that stands right before the answer
+systemText=$(cat <<'EOF'
+You write one-line git commit headers in the Conventional Commits format:
+type(scope): description
+Types: feat (new feature), fix (bug fix), docs (documentation only), style (formatting only),
+refactor, perf, test, build, ci, chore (config, tooling, license, gitignore), revert.
+The scope is optional: one lowercase word naming the changed module or file without extension.
+The description is English, imperative mood, lowercase first letter, no period, at most 60 characters.
+Describe only what the diff really changes. Answer with the header line only, no quotes or markdown.
+Examples:
+fix(parser): handle empty input
+docs(readme): add installation steps
+feat(calculator): ask the user for a discount
+EOF
+)
+
+promptText=$(cat <<EOF
+Staged files (A - added, M - modified, D - deleted):
+$stagedFiles
+
+Staged diff:
+$shortDiff
+
+Only these files changed:
+$stagedFiles
+Type to use: $typeHint
+Scope to use: $scopeHint
+Verb to start the description with: $verbHint
+Write the commit header for exactly these staged changes, at most 60 characters.
+EOF
+)
+
+workDir=$(mktemp -d)
+trap 'rm -rf "$workDir"' EXIT
+requestFile="$workDir/request.json"
+errorFile="$workDir/curl-error.txt"
+
+# The body goes through a file: a diff can be longer than a command line
+{
+  printf '{"model":"%s","stream":false,' "$ollamaModel"
+  printf '"options":{"temperature":0.2,"num_predict":60},'
+  printf '"system":"'
+  printf '%s' "$systemText" | jsonEscape
+  printf '","prompt":"'
+  printf '%s' "$promptText" | jsonEscape
+  printf '"}'
+} > "$requestFile"
+
+printInfo "asking $ollamaModel for a draft (timeout ${requestTimeout} s)..."
+response=$(curl --silent --show-error \
+  --connect-timeout "$connectTimeout" --max-time "$requestTimeout" \
+  -H "Content-Type: application/json" \
+  --data-binary "@$requestFile" \
+  "$ollamaUrl" 2>"$errorFile")
+curlStatus=$?
+
+# curl exit codes: 7 - nobody listens on the port, 28 - time is over
+case "$curlStatus" in
+  0)
+    ;;
+  7)
+    giveUp "Ollama is not running ($ollamaUrl refused the connection)."
+    ;;
+  28)
+    giveUp "Ollama did not answer within $requestTimeout s (timeout)."
+    ;;
+  *)
+    giveUp "request to Ollama failed: $(head -n 1 "$errorFile")"
+    ;;
+esac
+
+# Ollama reports problems such as a missing model in the "error" field
+ollamaError=$(printf '%s' "$response" | sed -n 's/.*"error":"\(\([^"\\]\|\\.\)*\)".*/\1/p' | jsonUnescape)
+if [ -n "$ollamaError" ]; then
+  giveUp "Ollama error: $ollamaError"
+fi
+
+# The generated text is in the "response" field
+modelText=$(printf '%s' "$response" | sed -n 's/.*"response":"\(\([^"\\]\|\\.\)*\)".*/\1/p' | jsonUnescape)
+
+# Small models like to wrap the answer in quotes or backticks
+# and to write the scope as a file name, so the part before ":" is
+# lowercased and a file extension in the scope is dropped
+commitHeader=$(printf '%s\n' "$modelText" \
+  | sed -e 's/`//g' -e 's/^[[:space:]"'"'"'*-]*//' -e 's/[[:space:]"'"'"'.]*$//' \
+  | sed -e 's/^[^:]*:/\L&/' -e 's/^\([a-z]*\)(\.\{0,1\}\([a-z0-9_/-]\{1,\}\)\(\.[a-z0-9]*\)\{0,1\})/\1(\2)/' \
+  | grep -E -m 1 "$headerPattern")
+
+if [ -z "$commitHeader" ]; then
+  firstLine=$(printf '%s\n' "$modelText" | grep -v '^[[:space:]]*$' | head -n 1)
+  giveUp "model answer does not match \"type(scope): description\": $firstLine"
+fi
+
+if [ "${#commitHeader}" -gt "$maxHeaderLength" ]; then
+  giveUp "model header is longer than $maxHeaderLength characters: $commitHeader"
+fi
+
+# The draft goes on top, the comments Git put into the file stay below
+draftFile="$workDir/draft.txt"
+{
+  printf '%s\n' "$commitHeader"
+  cat "$messageFile"
+} > "$draftFile"
+cat "$draftFile" > "$messageFile"
+
+printInfo "draft: $commitHeader"
+exit 0

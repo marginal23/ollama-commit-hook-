@@ -1,0 +1,11 @@
+#!/bin/sh
+#
+# Minimal prepare-commit-msg hook: step 1 of the lab.
+# It only appends a test line to the commit message file,
+# so we can see that Git (and Fork) really run the hook.
+#
+# $1 - path to the file with the commit message
+
+messageFile="$1"
+
+echo "test: hook works" >> "$messageFile"
