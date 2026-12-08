@@ -9,6 +9,7 @@
 using namespace std;
 
 int main() {
+  double maxDiscountPercent = 100.0;
   double price, discountPercent, discount, finalPrice;
 
   cout << "Enter the price: ";
@@ -16,7 +17,7 @@ int main() {
   cout << "Enter the discount, %: ";
   cin >> discountPercent;
 
-  discount = price * discountPercent / 100.0;
+  discount = price * discountPercent / maxDiscountPercent;
   finalPrice = price - discount;
 
   cout << "Discount: " << discount
