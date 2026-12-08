@@ -1,0 +1,19 @@
+# Visual Studio build output and local settings
+.vs/
+x64/
+Debug/
+Release/
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.idb
+*.tlog
+*.log
+*.lastbuildstate
+*.user
+
+# OS files
+Thumbs.db
+Desktop.ini
+.DS_Store
